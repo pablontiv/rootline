@@ -3,6 +3,8 @@ package skilldist
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -360,7 +362,8 @@ func TestStoreRejectsMalformedJSONL(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(store.receiptsPath()), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(store.receiptsPath(), []byte("{bad json}\n"), 0o600); err != nil {
+	malformed := []byte("{bad json}\n")
+	if err := os.WriteFile(store.receiptsPath(), malformed, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := store.Load("r1"); err == nil {
@@ -368,6 +371,84 @@ func TestStoreRejectsMalformedJSONL(t *testing.T) {
 	}
 	if _, _, err := store.Latest(); err == nil {
 		t.Fatal("Latest accepted malformed JSONL")
+	}
+	if err := store.Append(semanticallyValidInstallReceipt()); err == nil || !strings.Contains(err.Error(), "malformed receipt JSONL at line 1") {
+		t.Fatalf("Append error = %v, want malformed receipt at line 1", err)
+	}
+	after, err := os.ReadFile(store.receiptsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(after, malformed) {
+		t.Fatalf("failed append changed journal to %q, want %q", after, malformed)
+	}
+}
+
+func TestStoreVerifyBackupDistinguishesAbsentFromMissingDirectory(t *testing.T) {
+	root := t.TempDir()
+	store := NewStore(root)
+	original := filepath.Join(root, "original")
+	backup := Backup{Destination: DestinationClaude, OriginalPath: original, Kind: KindAbsent}
+	if err := store.VerifyBackup(backup); err != nil {
+		t.Fatalf("VerifyBackup for absent preimage: %v", err)
+	}
+
+	backup.Kind = KindDirectory
+	backup.StoredPath = filepath.Join(root, "missing-backup")
+	backup.Digest = "sha256:preimage"
+	if err := store.VerifyBackup(backup); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("VerifyBackup error = %v, want missing directory", err)
+	}
+}
+
+func TestStoreBackupRejectsMissingPreimage(t *testing.T) {
+	for _, kind := range []EntryKind{KindDirectory, KindDivergentSymlink} {
+		t.Run(string(kind), func(t *testing.T) {
+			root := t.TempDir()
+			store := NewStore(root)
+			if err := store.Reserve("r1"); err != nil {
+				t.Fatal(err)
+			}
+			state := DestinationState{ID: DestinationClaude, Path: filepath.Join(root, "missing"), Kind: kind}
+			if _, err := store.Backup("r1", state); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("Backup error = %v, want missing preimage", err)
+			}
+			entries, err := os.ReadDir(store.receiptBackupDir("r1"))
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("reserved backup directory entries = %v, err = %v, want empty directory", entries, err)
+			}
+		})
+	}
+}
+
+func TestStoreReservePreservesFileBlockingBackupRoot(t *testing.T) {
+	store := NewStore(t.TempDir())
+	mustWriteSkillFile(t, store.root, backupsDirName, "existing data")
+
+	if err := store.Reserve("r1"); err == nil {
+		t.Fatal("Reserve accepted a file as the backup root")
+	}
+	got, err := os.ReadFile(store.backupsRoot())
+	if err != nil || string(got) != "existing data" {
+		t.Fatalf("backup root contents = %q, err = %v, want unchanged file", got, err)
+	}
+}
+
+func TestStoreLatestRejectsJournalWithOversizedLine(t *testing.T) {
+	store := NewStore(t.TempDir())
+	if err := store.Append(semanticallyValidInstallReceipt()); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.OpenFile(store.receiptsPath(), os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, writeErr := file.WriteString(strings.Repeat(" ", 1<<20) + "\n")
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if latest, ok, err := store.Latest(); err == nil || ok || latest.ID != "" {
+		t.Fatalf("Latest = %#v, %v, %v, want an error and no partial result", latest, ok, err)
 	}
 }
 

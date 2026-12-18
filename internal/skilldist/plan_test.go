@@ -161,6 +161,39 @@ func TestRestorePlanUsesRecordedPreimagesAndBindsReceiptAndCurrentState(t *testi
 	}
 }
 
+func TestUninstallAndRestorePlansRejectUnsupportedDestinationID(t *testing.T) {
+	source := Source{RepoRoot: "/repo", SkillPath: "/repo/.agents/skills/rootline", Commit: "abc", Digest: "sha256:source"}
+	receipt := completeInstallReceiptForPlan("receipt-1", source)
+	state := receipt.Actions[0].After
+	state.ID = DestinationID("legacy")
+
+	_, err := BuildUninstallPlan(receipt, []DestinationState{state})
+	assertOperationErrorCode(t, err, ErrUnsupportedFileType)
+	_, err = BuildRestorePlan(receipt, []DestinationState{state})
+	assertOperationErrorCode(t, err, ErrUnsupportedFileType)
+}
+
+func TestUninstallPlanRejectsReceiptEvidenceForDifferentSource(t *testing.T) {
+	source := Source{RepoRoot: "/repo", SkillPath: "/repo/.agents/skills/rootline", Commit: "abc", Digest: "sha256:source"}
+	receipt := completeInstallReceiptForPlan("receipt-1", source)
+	state := receipt.Actions[0].After
+	state.LexicalTarget = "/other/.agents/skills/rootline"
+	state.CanonicalTarget = state.LexicalTarget
+	receipt.Actions[0].After = state
+
+	_, err := BuildUninstallPlan(receipt, []DestinationState{state})
+	assertOperationErrorCode(t, err, ErrRestoreConflict)
+}
+
+func TestRestorePlanRejectsUnsupportedRecordedPreimage(t *testing.T) {
+	source := Source{RepoRoot: "/repo", SkillPath: "/repo/.agents/skills/rootline", Commit: "abc", Digest: "sha256:source"}
+	receipt := completeInstallReceiptForPlan("receipt-1", source)
+	receipt.Actions[0].Before.Kind = KindUnsupported
+
+	_, err := BuildRestorePlan(receipt, []DestinationState{receipt.Actions[0].After})
+	assertOperationErrorCode(t, err, ErrUnsupportedFileType)
+}
+
 func completeInstallReceiptForPlan(id string, source Source) Receipt {
 	return Receipt{
 		ID:        id,

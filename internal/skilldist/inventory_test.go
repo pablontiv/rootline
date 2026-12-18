@@ -1,10 +1,20 @@
 package skilldist
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestInventoryDestinationsRejectsMissingSource(t *testing.T) {
+	source := Source{SkillPath: filepath.Join(t.TempDir(), "missing")}
+	states, err := InventoryDestinations(t.TempDir(), source)
+	if !errors.Is(err, fs.ErrNotExist) || len(states) != 0 {
+		t.Fatalf("InventoryDestinations = %#v, %v, want missing source and no inventory", states, err)
+	}
+}
 
 func TestSupportedDestinationsReturnsClaudeAndAgentsInOrder(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "home")
