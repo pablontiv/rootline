@@ -1,0 +1,192 @@
+description: Run and independently review an eligible Rootline experiment without landing code
+type: graph
+labels: [rootline, experiment]
+hist_retention_runs: 50
+shell: bash
+harness:
+  provider: pi
+  exclude_tools: codemode
+artifacts: {enabled: true}
+
+params:
+  - ISSUE: ""
+
+env:
+  - REPO_ROOT: /home/shared/harness/rootline
+  - BOOTSTRAP: ${env.REPO_ROOT}/.dagu
+  - RUN_ID: ${context.run.id}
+  - DAGU_DIR: /home/shared/harness/.rootline-delivery/experiment/runs/${context.run.id}/dagu
+  - ENGINE: experiment
+  - PATH: /home/pones/bin:/home/pones/.local/bin:/run/current-system/sw/bin:/home/pones/.local/opt/dagu:/usr/local/bin:/usr/bin:/bin
+
+steps:
+  - id: prune_state
+    run: |
+      set -eu
+      bash "$BOOTSTRAP/gate.sh" verify
+      node "$BOOTSTRAP/vendor/workflow-kit/cli.mjs" experiment prune --lane "$BOOTSTRAP/lane.env"
+
+  - id: select_issue
+    depends: [prune_state]
+    retry_policy: &network_retry {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30, exit_code: [75]}
+    env:
+      - REQUESTED_ISSUE: ${params.ISSUE}
+    run: node "$BOOTSTRAP/vendor/workflow-kit/cli.mjs" experiment select --lane "$BOOTSTRAP/lane.env"
+    output:
+      number: {from: stdout, decode: json, select: .number}
+
+  - id: reserve
+    depends: [select_issue]
+    preconditions: &selected
+      - condition: ${select_issue.output.number}
+        expected: 're:^[1-9][0-9]*$'
+    retry_policy: *network_retry
+    env:
+      - ISSUE_NUM: ${select_issue.output.number}
+    run: node "$BOOTSTRAP/vendor/workflow-kit/cli.mjs" experiment reserve --lane "$BOOTSTRAP/lane.env"
+
+  - id: freeze_dagu
+    depends: [reserve]
+    preconditions: *selected
+    run: node "$BOOTSTRAP/vendor/workflow-kit/cli.mjs" freeze --repo "$REPO_ROOT" --output "$DAGU_DIR"
+
+  - id: prepare_worktree
+    depends: [freeze_dagu]
+    preconditions: *selected
+    retry_policy: *network_retry
+    run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" experiment prepare --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR"
+    output:
+      path: {from: stdout, decode: json, select: .path}
+
+  - id: render_issue
+    depends: [prepare_worktree]
+    preconditions: *selected
+    run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" experiment render --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR"
+    output:
+      runner_dir: {from: stdout, decode: json, select: .runner_dir}
+      review_dir: {from: stdout, decode: json, select: .review_dir}
+      reviewer_session: {from: stdout, decode: json, select: .reviewer_session}
+      runner_model: {from: stdout, decode: json, select: .runner_model}
+      reviewer_model: {from: stdout, decode: json, select: .reviewer_model}
+
+  - id: run_experiment
+    depends: [render_issue]
+    preconditions: *selected
+    action: harness.run
+    retry_policy: &harness_retry {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30, exit_code: [69]}
+    working_dir: ${prepare_worktree.output.path}
+    env:
+      - PATH: ${env.DAGU_DIR}/vendor/workflow-kit/bin:${env.PATH}
+      - SANDBOX_MODE: none
+    with:
+      prompt: |
+        Read ${render_issue.output.runner_dir}/issue.json and run the experiment in this disposable checkout.
+        Write your publication-ready report to ${render_issue.output.runner_dir}/report.md, not the checkout.
+      model: ${render_issue.output.runner_model}
+      thinking: medium
+      append_system_prompt: ${render_issue.output.runner_dir}/role.md
+      session_dir: ${render_issue.output.runner_dir}
+      no_session: false
+      no_extensions: true
+      no_mcp: true
+      no_skills: true
+    stdout: {artifact: runner.log}
+
+  - id: check_report
+    depends: [run_experiment]
+    preconditions: *selected
+    env:
+      - RUNNER_STDOUT: ${context.paths.artifacts_dir}/runner.log
+    run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" experiment check-report --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR" --artifact "$RUNNER_STDOUT"
+    output:
+      status: {from: stdout, decode: json, select: .status}
+
+  - id: offline_checks
+    depends: [check_report]
+    preconditions: &ready
+      - condition: ${check_report.output.status}
+        expected: ready
+    continue_on: {skipped: true}
+    run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" experiment offline --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR"
+
+  - id: review_report
+    depends: [offline_checks]
+    preconditions: *ready
+    continue_on: {skipped: true}
+    action: harness.run
+    retry_policy: *harness_retry
+    working_dir: ${render_issue.output.review_dir}
+    env:
+      - PATH: ${env.DAGU_DIR}/vendor/workflow-kit/bin:${env.PATH}
+      - SANDBOX_MODE: none
+    with:
+      prompt: |
+        Independently review the staged report.md against issue.json, offline.txt, and flags.txt.
+        Emit only the required decision line.
+      model: ${render_issue.output.reviewer_model}
+      thinking: high
+      tools: read,grep,find,ls
+      append_system_prompt: ${render_issue.output.review_dir}/role.md
+      session_dir: ${render_issue.output.reviewer_session}
+      no_session: false
+      no_extensions: true
+      no_mcp: true
+      no_skills: true
+    stdout: {artifact: review.log}
+
+  - id: decide
+    depends: [review_report]
+    preconditions: *selected
+    env:
+      - REVIEW_STDOUT: ${context.paths.artifacts_dir}/review.log
+    run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" experiment decide --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR" --artifact "$REVIEW_STDOUT"
+    output:
+      verdict: {from: stdout, decode: json, select: .verdict}
+
+  - id: publish_verdict
+    depends: [decide]
+    preconditions:
+      - condition: ${decide.output.verdict}
+        expected: 're:^(PASS|FAIL)$'
+    retry_policy: *network_retry
+    run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" experiment publish --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR"
+
+  - id: notify_pass
+    depends: [publish_verdict]
+    preconditions:
+      - condition: ${decide.output.verdict}
+        expected: PASS
+    retry_policy: *network_retry
+    run: bash "$DAGU_DIR/root-handler.sh" notify
+
+  - id: escalate
+    depends: [decide]
+    preconditions:
+      - condition: ${decide.output.verdict}
+        expected: 're:^(exhausted|INCONCLUSIVE)$'
+    retry_policy: *network_retry
+    run: bash "$DAGU_DIR/root-handler.sh" escalate
+
+handler_on:
+  success:
+    action: dag.enqueue
+    with:
+      dag: dispatch
+      params:
+        TRIGGER_DAG: "${context.dag.name}"
+
+  failure:
+    id: report_failure
+    env:
+      - REQUESTED_ISSUE: ${params.ISSUE}
+      - FAILED_STEPS: |
+          prune_state:${prune_state.exit_code} select_issue:${select_issue.exit_code} reserve:${reserve.exit_code}
+          freeze_dagu:${freeze_dagu.exit_code} prepare_worktree:${prepare_worktree.exit_code} render_issue:${render_issue.exit_code}
+          run_experiment:${run_experiment.exit_code} check_report:${check_report.exit_code} offline_checks:${offline_checks.exit_code}
+          review_report:${review_report.exit_code} decide:${decide.exit_code} publish_verdict:${publish_verdict.exit_code}
+          notify_pass:${notify_pass.exit_code} escalate:${escalate.exit_code}
+    run: bash "$BOOTSTRAP/root-handler.sh" infrastructure --stage "$FAILED_STEPS"
+
+  exit:
+    id: remove_worktree
+    run: bash "$BOOTSTRAP/root-handler.sh" cleanup

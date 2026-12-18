@@ -51,3 +51,8 @@ context/
 
 # Local Dagu workflows and issue/PoC worktrees (not versioned)
 /.workspace/
+
+# Dagu lane runtime state and vendored executable
+.dagu/state/
+.dagu/worktrees/
+!.dagu/vendor/workflow-kit/bin/

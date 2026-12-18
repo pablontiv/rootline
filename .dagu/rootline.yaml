@@ -1,0 +1,305 @@
+description: Deliver eligible Rootline issues through a standalone checkout, QA, and protected PR landing
+type: graph
+labels: [rootline]
+hist_retention_runs: 50
+shell: bash
+artifacts: {enabled: true}
+
+params:
+  - ISSUE: ""
+  - MAX_ATTEMPTS: "3"
+
+env:
+  - REPO_ROOT: /home/shared/harness/rootline
+  - BOOTSTRAP: ${env.REPO_ROOT}/.dagu
+  - RUN_ID: ${context.run.id}
+  - DAGU_DIR: /home/shared/harness/.rootline-delivery/runs/${context.run.id}/dagu
+  - ENGINE: delivery
+  - PATH: /home/pones/bin:/home/pones/.local/bin:/run/current-system/sw/bin:/home/pones/.local/opt/dagu:/usr/local/bin:/usr/bin:/bin
+
+steps:
+  - id: prune_state
+    run: |
+      set -eu
+      bash "$BOOTSTRAP/gate.sh" verify
+      node "$BOOTSTRAP/vendor/workflow-kit/cli.mjs" delivery prune --lane "$BOOTSTRAP/lane.env"
+
+  - id: select_issue
+    depends: [prune_state]
+    retry_policy: &network_retry {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30, exit_code: [75]}
+    env:
+      - REQUESTED_ISSUE: ${params.ISSUE}
+    run: node "$BOOTSTRAP/vendor/workflow-kit/cli.mjs" delivery select --lane "$BOOTSTRAP/lane.env"
+    output:
+      number: {from: stdout, decode: json, select: .number}
+
+  - id: reserve
+    depends: [select_issue]
+    preconditions: &selected
+      - condition: ${select_issue.output.number}
+        expected: 're:^[1-9][0-9]*$'
+    retry_policy: *network_retry
+    env:
+      - ISSUE_NUM: ${select_issue.output.number}
+      - MAX_ATTEMPTS: ${params.MAX_ATTEMPTS}
+    run: node "$BOOTSTRAP/vendor/workflow-kit/cli.mjs" delivery reserve --lane "$BOOTSTRAP/lane.env" --max-attempts "$MAX_ATTEMPTS"
+    output:
+      path: {from: stdout, decode: json, select: .path}
+      sessions: {from: stdout, decode: json, select: .sessions}
+
+  - id: freeze_dagu
+    depends: [reserve]
+    preconditions: *selected
+    run: node "$BOOTSTRAP/vendor/workflow-kit/cli.mjs" freeze --repo "$REPO_ROOT" --output "$DAGU_DIR"
+
+  - id: prepare_worktree
+    depends: [freeze_dagu]
+    preconditions: *selected
+    retry_policy: *network_retry
+    # Fetch, pinned-base install, and issue snapshot.
+    env:
+      - ROOT_ARTIFACTS: ${context.paths.artifacts_dir}
+    run: |
+      set -eu
+      node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" delivery prepare --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR"
+      mkdir -p -- "$ROOT_ARTIFACTS"
+      cp -- "${DAGU_DIR%/*}/issue.json" "$ROOT_ARTIFACTS/issue.json"
+
+  - id: implement
+    depends: [prepare_worktree]
+    preconditions: *selected
+    output: IMPLEMENT_RUN
+    action: dag.run
+    working_dir: ${reserve.output.path}
+    with:
+      dag: rootline-attempt
+      params:
+        WORKTREE: ${reserve.output.path}
+        RUN_ID: ${context.run.id}
+        DAGU_DIR: ${env.DAGU_DIR}
+        SESSIONS: ${reserve.output.sessions}
+        ROOT_ARTIFACTS: ${context.paths.artifacts_dir}
+        MAX_ATTEMPTS: ${params.MAX_ATTEMPTS}
+        PATH: ${env.PATH}
+    repeat_policy:
+      repeat: while
+      # Bound base_moved retries separately from the MAX_ATTEMPTS implementation budget.
+      limit: 10
+      interval_sec: 1
+      condition: ${IMPLEMENT_RUN.outputValues.outcome}
+      expected: retry
+
+  - id: repeat_cap
+    depends: [implement]
+    preconditions:
+      - condition: ${implement.outputs.outcome}
+        expected: retry
+    run: |
+      echo 'Implementation repeat limit reached while the attempt still requested a retry.' >&2
+      exit 69
+
+  - id: escalate
+    depends: [implement]
+    preconditions:
+      - condition: ${implement.outputs.outcome}
+        expected: 're:^(exhausted|blocked)$'
+    retry_policy: *network_retry
+    run: bash "$DAGU_DIR/root-handler.sh" escalate
+
+  - id: land
+    depends: [implement]
+    preconditions:
+      - condition: ${implement.outputs.outcome}
+        expected: pass
+    retry_policy: *network_retry
+    env:
+      - LANDED_COMMIT: ${implement.outputs.commit}
+    run: node "$DAGU_DIR/vendor/workflow-kit/cli.mjs" delivery close --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR" --commit "$LANDED_COMMIT"
+
+handler_on:
+  success:
+    action: dag.enqueue
+    with:
+      dag: dispatch
+      params:
+        TRIGGER_DAG: "${context.dag.name}"
+
+  failure:
+    id: report_failure
+    env:
+      - REQUESTED_ISSUE: ${params.ISSUE}
+      - FAILED_STEPS: |
+          prune_state:${prune_state.exit_code} select_issue:${select_issue.exit_code} reserve:${reserve.exit_code}
+          freeze_dagu:${freeze_dagu.exit_code} prepare_worktree:${prepare_worktree.exit_code}
+          implement:${implement.exit_code} repeat_cap:${repeat_cap.exit_code} escalate:${escalate.exit_code} land:${land.exit_code}
+    run: bash "$BOOTSTRAP/root-handler.sh" infrastructure --stage "$FAILED_STEPS"
+
+  exit:
+    id: remove_worktree
+    run: bash "$BOOTSTRAP/root-handler.sh" cleanup
+---
+name: rootline-attempt
+type: graph
+labels: [rootline]
+hist_retention_runs: 50
+shell: bash
+working_dir: ${params.WORKTREE}
+harness:
+  provider: pi
+  # Keep tool calls directly auditable; dynamic codemode arguments are not.
+  exclude_tools: codemode
+artifacts: {enabled: true}
+
+params:
+  - WORKTREE: ""
+  - RUN_ID: ""
+  - DAGU_DIR: ""
+  - SESSIONS: ""
+  - ROOT_ARTIFACTS: ""
+  - MAX_ATTEMPTS: "3"
+  - PATH: ""
+
+env:
+  - ATTEMPT_ID: ${context.run.id}
+
+steps:
+  - id: begin
+    run: bash "$DAGU_DIR/attempt-step.sh" begin
+    output:
+      implement: {from: stdout, decode: json, select: .implement}
+      validate: {from: stdout, decode: json, select: .validate}
+      impl_model: {from: stdout, decode: json, select: .impl_model}
+      qa_model: {from: stdout, decode: json, select: .qa_model}
+
+  - id: implement
+    continue_on: {skipped: true}
+    depends: [begin]
+    preconditions:
+      - condition: ${begin.output.implement}
+        expected: "true"
+    action: harness.run
+    retry_policy: &harness_retry {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30, exit_code: [69]}
+    env:
+      - PATH: ${params.DAGU_DIR}/vendor/workflow-kit/bin:${params.PATH}
+      - SANDBOX_MODE: none
+    with:
+      prompt: |
+        Read ${params.SESSIONS}/implement/implementation.md for the issue, attempt budget,
+        and any diagnostics from previous attempts. Implement the issue and
+        commit the candidate in the current worktree.
+      model: ${begin.output.impl_model}
+      thinking: medium
+      append_system_prompt: ${params.SESSIONS}/implement/role.md
+      session_dir: ${params.SESSIONS}/implement
+      no_session: false
+    stdout: {artifact: impl.log}
+
+  - id: verify_implementation
+    continue_on: {skipped: true}
+    depends: [implement]
+    preconditions:
+      - condition: ${begin.output.validate}
+        expected: "true"
+    env:
+      - IMPL_STDOUT: ${context.paths.artifacts_dir}/impl.log
+    run: bash "$DAGU_DIR/attempt-step.sh" verify-impl --artifact "$IMPL_STDOUT"
+    output:
+      validate: {from: stdout, decode: json, select: .validate}
+
+  - id: inspect_diff
+    continue_on: {skipped: true}
+    depends: [verify_implementation]
+    retry_policy: &attempt_network_retry {limit: 3, interval_sec: 5, backoff: true, max_interval_sec: 30, exit_code: [75]}
+    preconditions:
+      - condition: ${verify_implementation.output.validate}
+        expected: "true"
+    run: bash "$DAGU_DIR/attempt-step.sh" inspect
+    output:
+      valid: {from: stdout, decode: json, select: .valid}
+
+  - id: install
+    continue_on: {skipped: true}
+    depends: [inspect_diff]
+    preconditions:
+      - condition: ${inspect_diff.output.valid}
+        expected: "true"
+    retry_policy: *attempt_network_retry
+    run: bash "$DAGU_DIR/attempt-step.sh" install
+    output:
+      passed: {from: stdout, decode: json, select: .passed}
+
+  - id: gate
+    continue_on: {skipped: true}
+    depends: [install]
+    preconditions:
+      - condition: ${install.output.passed}
+        expected: "true"
+    run: bash "$DAGU_DIR/attempt-step.sh" gate
+    output:
+      passed: {from: stdout, decode: json, select: .passed}
+
+  - id: stage_qa
+    continue_on: {skipped: true}
+    depends: [gate]
+    preconditions:
+      - condition: ${gate.output.passed}
+        expected: "true"
+    # The kit's experiment transition stages QA inputs when inline checks are disabled.
+    run: bash "$DAGU_DIR/attempt-step.sh" experiment
+    output:
+      passed: {from: stdout, decode: json, select: .passed}
+
+  - id: qa
+    continue_on: {skipped: true}
+    depends: [stage_qa]
+    preconditions:
+      - condition: ${stage_qa.output.passed}
+        expected: "true"
+    action: harness.run
+    retry_policy: *harness_retry
+    env:
+      - PATH: ${params.DAGU_DIR}/vendor/workflow-kit/bin:${params.PATH}
+      - SANDBOX_MODE: none
+    with:
+      prompt: |
+        Review the issue, gate results, and diff in ${params.SESSIONS}/qa/issue.json,
+        ${params.SESSIONS}/qa/gate.log, and ${params.SESSIONS}/qa/diff.md.
+        Independently review the committed candidate against origin/master.
+      model: ${begin.output.qa_model}
+      thinking: high
+      tools: read,grep,find,ls,bash
+      append_system_prompt: ${params.SESSIONS}/qa/role.md
+      session_dir: ${params.SESSIONS}/qa
+      no_session: false
+    stdout: {artifact: qa.log}
+
+  - id: verify_qa
+    continue_on: {skipped: true}
+    depends: [qa]
+    preconditions:
+      - condition: ${stage_qa.output.passed}
+        expected: "true"
+    env:
+      - QA_STDOUT: ${context.paths.artifacts_dir}/qa.log
+    run: bash "$DAGU_DIR/attempt-step.sh" verify-qa --artifact "$QA_STDOUT"
+    output:
+      passed: {from: stdout, decode: json, select: .passed}
+
+  - id: deliver
+    continue_on: {skipped: true}
+    depends: [verify_qa]
+    preconditions:
+      - condition: ${verify_qa.output.passed}
+        expected: "true"
+    # Retry service errors, not an expired CI wait.
+    retry_policy: *attempt_network_retry
+    run: bash "$DAGU_DIR/attempt-step.sh" deliver
+
+  - id: finish
+    depends: [deliver]
+    run: bash "$DAGU_DIR/attempt-step.sh" finish
+    stdout:
+      outputs:
+        fields:
+          outcome: {decode: json, select: .outcome}
+          commit: {decode: json, select: .commit}

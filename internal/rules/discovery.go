@@ -346,11 +346,11 @@ func IsRealSchemaError(err error) bool {
 // Returns true if entries[0].Stem.Root is false (walk stopped at fs root, not a marker).
 // Returns false if entries[0].Stem.Root is true (walk stopped at a marker).
 func ChainHasNoDeclaredBoundary(entries []StemEntry) bool {
-	if len(entries) == 0 {
-		return true // No entries means no boundary
+	// Entries are ordered root-to-leaf.
+	for _, entry := range entries {
+		return !entry.Stem.Root
 	}
-	// entries are ordered root-to-leaf; entries[0] is the topmost
-	return !entries[0].Stem.Root
+	return true // No entries means no boundary
 }
 
 // ProposeRootDirectory returns the directory whose .stem should carry the

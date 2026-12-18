@@ -1,0 +1,167 @@
+default_mock: {}
+
+cases:
+  - name: idle without an eligible experiment
+    mocks:
+      select_issue:
+        outputs: {number: 0}
+    expect:
+      status: succeeded
+      steps:
+        select_issue:
+          called_with:
+            run: {contains: 'cli.mjs" experiment select'}
+        reserve: skipped
+        freeze_dagu: skipped
+        prepare_worktree: skipped
+        render_issue: skipped
+        run_experiment: skipped
+        check_report: skipped
+        offline_checks: skipped
+        review_report: skipped
+        decide: skipped
+        publish_verdict: skipped
+        notify_pass: skipped
+        escalate: skipped
+        handler_on.exit: succeeded
+
+  - name: approved PASS publishes and notifies after independent review
+    params: {ISSUE: '1'}
+    mocks: &ready
+      select_issue:
+        outputs: {number: 1}
+      prepare_worktree:
+        outputs: {path: /tmp}
+      render_issue:
+        outputs:
+          runner_dir: /tmp/rootline-experiment-test/runner
+          review_dir: /tmp/rootline-experiment-test/review
+          reviewer_session: /tmp/rootline-experiment-test/reviewer-session
+          runner_model: test-runner
+          reviewer_model: test-reviewer
+      check_report:
+        outputs: {status: ready}
+      decide:
+        outputs: {verdict: PASS}
+    expect:
+      status: succeeded
+      steps:
+        select_issue:
+          called_with:
+            env: {REQUESTED_ISSUE: '1'}
+        reserve:
+          called_with:
+            run: {contains: 'cli.mjs" experiment reserve'}
+        freeze_dagu:
+          called_with:
+            env: {ENGINE: experiment}
+            run: {contains: 'freeze --repo "$REPO_ROOT" --output "$DAGU_DIR"'}
+        run_experiment:
+          called_with:
+            with:
+              append_system_prompt: /tmp/rootline-experiment-test/runner/role.md
+              prompt: |
+                Read /tmp/rootline-experiment-test/runner/issue.json and run the experiment in this disposable checkout.
+                Write your publication-ready report to /tmp/rootline-experiment-test/runner/report.md, not the checkout.
+              session_dir: /tmp/rootline-experiment-test/runner
+              no_mcp: true
+        offline_checks:
+          called_with:
+            run: {contains: 'experiment offline --lane "$DAGU_DIR/lane.env" --lane-path "$DAGU_DIR"'}
+        review_report:
+          called_with:
+            with:
+              append_system_prompt: /tmp/rootline-experiment-test/review/role.md
+              session_dir: /tmp/rootline-experiment-test/reviewer-session
+              tools: 'read,grep,find,ls'
+              no_mcp: true
+        decide: succeeded
+        publish_verdict:
+          called_with:
+            run: {contains: 'cli.mjs" experiment publish'}
+        notify_pass: succeeded
+        escalate: skipped
+        handler_on.success:
+          called_with:
+            with: {dag: dispatch, params: {TRIGGER_DAG: rootline-experiment}}
+        handler_on.exit:
+          called_with:
+            run: {contains: 'root-handler.sh" cleanup'}
+
+  - name: approved FAIL publishes without notification or escalation
+    mocks:
+      <<: *ready
+      decide:
+        outputs: {verdict: FAIL}
+    expect:
+      status: succeeded
+      steps:
+        review_report: succeeded
+        publish_verdict: succeeded
+        notify_pass: skipped
+        escalate: skipped
+        handler_on.exit: succeeded
+
+  - name: approved INCONCLUSIVE escalates without publication or a PASS notification
+    mocks:
+      <<: *ready
+      decide:
+        outputs: {verdict: INCONCLUSIVE}
+    expect:
+      status: succeeded
+      steps:
+        review_report: succeeded
+        publish_verdict: skipped
+        notify_pass: skipped
+        escalate:
+          called_with:
+            run: {contains: 'root-handler.sh" escalate'}
+        handler_on.exit: succeeded
+
+  - name: independent rejection escalates without publishing the draft
+    mocks:
+      <<: *ready
+      decide:
+        outputs: {verdict: exhausted}
+    expect:
+      status: succeeded
+      steps:
+        review_report: succeeded
+        publish_verdict: skipped
+        notify_pass: skipped
+        escalate:
+          called_with:
+            run: {contains: 'root-handler.sh" escalate'}
+        handler_on.exit: succeeded
+
+  - name: malformed report is rejected before review
+    mocks:
+      <<: *ready
+      check_report:
+        outputs: {status: rejected}
+      decide:
+        outputs: {verdict: exhausted}
+    expect:
+      status: succeeded
+      steps:
+        offline_checks: skipped
+        review_report: skipped
+        decide: succeeded
+        publish_verdict: skipped
+        notify_pass: skipped
+        escalate: succeeded
+        handler_on.exit: succeeded
+
+  - name: runner failure cleans up and does not publish or block the issue
+    mocks:
+      <<: *ready
+      run_experiment:
+        results: [{exit_code: 1}]
+    expect:
+      status: failed
+      steps:
+        run_experiment: failed
+        publish_verdict: aborted
+        escalate: aborted
+        handler_on.failure: succeeded
+        handler_on.exit: succeeded

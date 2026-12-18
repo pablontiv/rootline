@@ -1,0 +1,170 @@
+default_mock: {}
+cases:
+  - name: no eligible issue skips delivery and cleans up
+    mocks:
+      select_issue: {outputs: {number: 0}}
+    expect:
+      status: succeeded
+      steps:
+        reserve: skipped
+        freeze_dagu: skipped
+        prepare_worktree: skipped
+        implement: skipped
+        repeat_cap: skipped
+        escalate: skipped
+        land: skipped
+        handler_on.exit: &cleanup
+          status: succeeded
+          called_with:
+            run: {contains: 'bash "$BOOTSTRAP/root-handler.sh" cleanup'}
+
+  - name: reviewed candidate closes the issue and redispatches
+    mocks: &delivery
+      select_issue: {outputs: {number: 16}}
+      reserve:
+        outputs: {path: /tmp/rootline-test, sessions: /tmp/rootline-sessions}
+      implement: {outputs: {outcome: pass, commit: landed-sha}}
+    expect:
+      status: succeeded
+      steps:
+        freeze_dagu:
+          called_with:
+            run: {contains: 'freeze --repo "$REPO_ROOT" --output "$DAGU_DIR"'}
+        prepare_worktree:
+          called_with:
+            run: {contains: 'delivery prepare --lane "$DAGU_DIR/lane.env"'}
+        implement:
+          called_with:
+            with:
+              dag: rootline-attempt
+              params: {WORKTREE: /tmp/rootline-test, SESSIONS: /tmp/rootline-sessions, MAX_ATTEMPTS: "3"}
+        repeat_cap: skipped
+        escalate: skipped
+        land:
+          status: succeeded
+          called_with:
+            env: {LANDED_COMMIT: landed-sha}
+            run: {contains: 'delivery close'}
+        handler_on.success:
+          called_with:
+            with: {dag: dispatch, params: {TRIGGER_DAG: rootline}}
+        handler_on.exit: *cleanup
+
+  - name: repeated revalidation can exceed the implementation budget
+    mocks:
+      <<: *delivery
+      implement:
+        results:
+          - &retry
+            stdout: '{"status":"succeeded","outputValues":{"outcome":"retry"}}'
+            outputs: {outcome: retry, commit: ""}
+          - *retry
+          - *retry
+          - *retry
+          - &pass
+            stdout: '{"status":"succeeded","outputValues":{"outcome":"pass","commit":"landed-sha"}}'
+            outputs: {outcome: pass, commit: landed-sha}
+    expect:
+      status: succeeded
+      steps:
+        implement: {status: succeeded, attempts: 5}
+        repeat_cap: skipped
+        land: succeeded
+        escalate: skipped
+
+  - name: persistent revalidation reaches the repeat cap and reports failure
+    real: [repeat_cap]
+    mocks:
+      <<: *delivery
+      implement:
+        results: [*retry, *retry, *retry, *retry, *retry, *retry, *retry, *retry, *retry, *retry, *pass]
+    expect:
+      status: failed
+      steps:
+        implement: {status: succeeded, attempts: 10}
+        repeat_cap:
+          status: failed
+          stderr: {contains: 'Implementation repeat limit reached'}
+        land: skipped
+        escalate: skipped
+        handler_on.failure: succeeded
+        handler_on.exit: *cleanup
+
+  - name: exhaustion escalates
+    mocks:
+      <<: *delivery
+      implement: {outputs: {outcome: exhausted, commit: ""}}
+    expect: &escalated
+      status: succeeded
+      steps:
+        repeat_cap: skipped
+        escalate:
+          status: succeeded
+          called_with:
+            run: {contains: 'bash "$DAGU_DIR/root-handler.sh" escalate'}
+        land: skipped
+        handler_on.success: succeeded
+        handler_on.exit: succeeded
+
+  - name: structured task block escalates
+    mocks:
+      <<: *delivery
+      implement: {outputs: {outcome: blocked, commit: ""}}
+    expect: *escalated
+
+  - name: implementation infrastructure failure reports and cleans up
+    mocks:
+      <<: *delivery
+      implement:
+        results:
+          - *retry
+          - exit_code: 69
+    expect:
+      status: failed
+      steps:
+        implement: {status: failed, attempts: 2}
+        repeat_cap: aborted
+        escalate: aborted
+        land: aborted
+        handler_on.failure: &failure
+          status: succeeded
+          called_with:
+            run: {contains: 'bash "$BOOTSTRAP/root-handler.sh" infrastructure --stage "$FAILED_STEPS"'}
+        handler_on.exit: *cleanup
+
+  - name: failed reservation prevents freezing or preparing
+    mocks:
+      <<: *delivery
+      reserve: {exit_code: 69}
+    expect:
+      status: failed
+      steps:
+        reserve: failed
+        freeze_dagu: aborted
+        prepare_worktree: aborted
+        handler_on.failure: *failure
+        handler_on.exit: *cleanup
+
+  - name: failed freeze prevents preparing the checkout
+    mocks:
+      <<: *delivery
+      freeze_dagu: {exit_code: 69}
+    expect:
+      status: failed
+      steps:
+        freeze_dagu: failed
+        prepare_worktree: aborted
+        handler_on.failure: *failure
+        handler_on.exit: *cleanup
+
+  - name: preflight failure cleans up the standalone checkout before implementation
+    mocks:
+      <<: *delivery
+      prepare_worktree: {exit_code: 69}
+    expect:
+      status: failed
+      steps:
+        prepare_worktree: failed
+        implement: aborted
+        handler_on.failure: *failure
+        handler_on.exit: *cleanup

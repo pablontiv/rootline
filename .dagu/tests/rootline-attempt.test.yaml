@@ -1,0 +1,78 @@
+default_mock: {}
+cases:
+  - name: successful gate stages QA and an accepted candidate reaches delivery
+    mocks: &pass
+      begin: {outputs: {implement: "true", validate: "true", impl_model: impl-fixture, qa_model: qa-fixture}}
+      verify_implementation: {outputs: {validate: "true"}}
+      inspect_diff: {outputs: {valid: "true"}}
+      install: {outputs: {passed: "true"}}
+      gate: {outputs: {passed: "true"}}
+      stage_qa: {outputs: {passed: "true"}}
+      verify_qa: {outputs: {passed: "true"}}
+      finish: {outputs: {outcome: pass, commit: landed-sha}}
+    expect:
+      status: succeeded
+      steps:
+        implement:
+          status: succeeded
+          called_with:
+            with: {model: impl-fixture}
+        stage_qa:
+          status: succeeded
+          called_with:
+            run: {contains: 'attempt-step.sh" experiment'}
+        qa:
+          status: succeeded
+          called_with:
+            with: {model: qa-fixture}
+        deliver: succeeded
+        finish: succeeded
+
+  - name: base revalidation skips implementation and rechecks the candidate
+    mocks:
+      <<: *pass
+      begin: {outputs: {implement: "false", validate: "true", impl_model: "", qa_model: qa-fixture}}
+    expect:
+      status: succeeded
+      steps:
+        implement: skipped
+        verify_implementation: succeeded
+        gate: succeeded
+        stage_qa: succeeded
+        qa: succeeded
+        deliver: succeeded
+
+  - name: rejected code gate skips QA and delivery
+    mocks:
+      <<: *pass
+      gate: {outputs: {passed: "false"}}
+    expect:
+      status: succeeded
+      steps:
+        stage_qa: skipped
+        qa: skipped
+        verify_qa: skipped
+        deliver: skipped
+        finish: succeeded
+
+  - name: independent QA rejection skips delivery
+    mocks:
+      <<: *pass
+      verify_qa: {outputs: {passed: "false"}}
+    expect:
+      status: succeeded
+      steps:
+        qa: succeeded
+        deliver: skipped
+        finish: succeeded
+
+  - name: infrastructure failure stops the attempt
+    mocks:
+      <<: *pass
+      stage_qa: {exit_code: 69}
+    expect:
+      status: failed
+      steps:
+        stage_qa: failed
+        qa: aborted
+        finish: aborted

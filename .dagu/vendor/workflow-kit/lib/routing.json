@@ -1,0 +1,31 @@
+{
+  "providers": {
+    "claudeAgent": { "instances": ["claudeAgent", "claude-ops"], "pi": "anthropic", "aliases": ["claude"] },
+    "antigravity": { "instances": ["antigravity", "antigravity-ops"] },
+    "codex": { "instances": ["codex", "codex-ops"], "pi": "openai-codex", "aliases": ["openai"] }
+  },
+  "targets": {
+    "claude-explore": { "instanceId": "claudeAgent", "model": "claude-sonnet-5-5", "options": { "effort": "medium" } },
+    "claude-deep": { "instanceId": "claudeAgent", "model": "claude-opus-5-5", "options": { "effort": "medium" } },
+    "claude-ops": { "instanceId": "claude-ops", "model": "claude-opus-5-5", "options": { "effort": "medium" } },
+    "claude-triage": { "instanceId": "claudeAgent", "model": "claude-fable-5-2", "options": { "effort": "medium" } },
+    "agy-explore": { "instanceId": "antigravity", "model": "gemini-4-carbon", "options": { "thought_level": "medium" } },
+    "agy-deep": { "instanceId": "antigravity", "model": "gemini-4-neon", "options": { "thought_level": "high" } },
+    "agy-ops": { "instanceId": "antigravity-ops", "model": "gemini-4-neon", "options": { "thought_level": "medium" } },
+    "agy-supervisor": { "instanceId": "antigravity-ops", "model": "gemini-4-neon", "options": { "thought_level": "high" } },
+    "codex-ops": { "instanceId": "codex-ops", "model": "gpt-6.2-sol", "options": { "reasoningEffort": "medium" } },
+    "codex-qa": { "instanceId": "codex", "model": "gpt-6.2-sol", "options": { "reasoningEffort": "medium" } },
+    "codex-deep": { "instanceId": "codex", "model": "gpt-6.2-sol", "options": { "reasoningEffort": "high" } }
+  },
+  "pools": {
+    "research": ["claude-explore", "agy-explore"],
+    "deep": ["claude-deep", "agy-deep"],
+    "triage": ["claude-triage", "agy-deep"],
+    "ops": ["claude-ops", "agy-ops", "codex-ops"],
+    "implementation": ["codex-ops", "claude-ops", "agy-ops"],
+    "qa": ["claude-deep", "agy-deep", "codex-qa"],
+    "rca": ["claude-ops", "agy-ops", "codex-ops"],
+    "notify": ["claude-ops", "agy-ops", "codex-ops"],
+    "supervisor": ["claude-ops", "agy-supervisor", "codex-ops"]
+  }
+}

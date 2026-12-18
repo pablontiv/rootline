@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Remove every reference to this shim, including aliases through symlinks.
+remaining_path="$PATH:"
+pi_path=()
+while [[ -n "$remaining_path" ]]; do
+  entry=${remaining_path%%:*}
+  remaining_path=${remaining_path#*:}
+  [[ "${entry:-.}/pi" -ef "$0" ]] || pi_path+=("$entry")
+done
+PATH=$(IFS=:; printf '%s' "${pi_path[*]}")
+export PATH
+
+context_flag=--no-context-files
+for arg in "$@"; do
+  case "$arg" in
+    --) break ;;
+    --no-context-files|-nc) context_flag=; break ;;
+  esac
+done
+if [[ -n "$context_flag" ]]; then set -- "$context_flag" "$@"; fi
+
+profile=${A4S_PI_PROFILE:-}
+unset A4S_PI_PROFILE
+for name in "${!DAGU_@}" "${!DAG_RUN_@}"; do unset "$name"; done
+case "${SANDBOX_MODE:-none}" in
+  none) set -- pi "$@" ;;
+  sbx)
+    case "$profile" in
+      agent-dev|agent-ro) ;;
+      *) echo 'pi shim: A4S_PI_PROFILE must be agent-dev or agent-ro' >&2; exit 64 ;;
+    esac
+    command -v sbx >/dev/null || { echo 'pi shim: sbx is required for SANDBOX_MODE=sbx' >&2; exit 69; }
+    set -- sbx "$profile" -- pi "$@"
+    ;;
+  *) echo 'pi shim: SANDBOX_MODE must be none or sbx' >&2; exit 64 ;;
+esac
+
+# Stream stderr to Dagu without touching stdout. Drain tee before matching.
+stderr=$(mktemp) || exec "$@"
+trap 'rm -f -- "$stderr"' EXIT
+exec {capture}> >(tee "$stderr" >&2)
+tee_pid=$!
+rc=0
+"$@" 2>&"$capture" {capture}>&- || rc=$?
+exec {capture}>&-
+wait "$tee_pid" || exit "$rc"
+
+# Match only terminal provider errors on stderr when Pi reports exit 1.
+if [[ $rc == 1 ]] && grep -Eiq \
+  -e '^Codex error: (Our servers are currently (overloaded|unavailable)|(The )?service (is )?(temporarily )?unavailable|server_overloaded|service_unavailable)([[:space:][:punct:]]|$)' \
+  -e '^((Type)?Error: )?(fetch failed: )?(getaddrinfo (EAI_AGAIN|ENOTFOUND)[[:space:]]+[^[:space:]]+|(connect |read |write )?(ECONNRESET|ETIMEDOUT|ECONNREFUSED)([[:space:]:,]|$))' \
+  "$stderr"; then
+  exit 69
+fi
+exit "$rc"
